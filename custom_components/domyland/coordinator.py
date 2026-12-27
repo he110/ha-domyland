@@ -22,6 +22,8 @@ from .api import (
     DomylandAuthError,
     DomylandError,
     async_get_mjpeg_frame,
+    camera_https_url,
+    uses_door_frames,
 )
 from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION, UPDATE_INTERVAL
 
@@ -41,7 +43,7 @@ class BuildingData:
     place_address: str
     doors: dict[int, dict[str, Any]] = field(default_factory=dict)
     cameras: dict[int, dict[str, Any]] = field(default_factory=dict)
-    # Встроенные камеры домофонов (door_id → детали с полем `video`).
+    # Встроенные камеры домофонов (door_id → свежие детали двери).
     door_cameras: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -270,8 +272,14 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
             source = {**building.doors.get(door_id, {}), **detail, "id": door_id}
             building.doors[door_id] = source
             self._remember(building.building_id, "doors", source)
-            if self.enable_cameras and detail.get("video"):
-                building.door_cameras[door_id] = detail
+            if not self.enable_cameras:
+                return
+            if uses_door_frames(detail):
+                if camera_https_url(detail.get("image")) is None:
+                    return
+            elif not detail.get("video"):
+                return
+            building.door_cameras[door_id] = detail
 
         results = await asyncio.gather(
             *(_one(door_id) for door_id in to_check), return_exceptions=True

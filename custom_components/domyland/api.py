@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import SplitResult, urlsplit
 
 import aiohttp
 
@@ -19,10 +20,39 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def camera_https_url(value: Any) -> SplitResult | None:
+    """Разобрать подписанную ссылку, не меняя кодировку её параметров."""
+    if not isinstance(value, str) or "#" in value or any(c.isspace() for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme == "https"
+            and url.hostname
+            and url.username is None
+            and url.port != 0
+        ):
+            return url
+    except ValueError:
+        pass  # Некорректный адрес или порт.
+    return None
+
+
+def uses_door_frames(detail: dict) -> bool:
+    """У BAS IP /watch открывает HTML-плеер; у других камер возможен прямой MJPEG."""
+    if str(detail.get("videoType")) != "1":
+        return False
+    video = detail.get("video")
+    if not isinstance(video, str) or not video:
+        return True
+    path = video.partition("?")[0].partition("#")[0]
+    return path.rstrip("/").endswith("/watch")
+
+
 async def async_get_mjpeg_frame(
     session: aiohttp.ClientSession, url: str
 ) -> bytes | None:
-    """Проверить поток настоящим JPEG-кадром, не сохраняя его на диск."""
+    """Прочитать JPEG из одиночного снимка или MJPEG-потока."""
     try:
         async with session.get(
             url,
@@ -189,8 +219,8 @@ class DomylandApiClient:
     ) -> dict[str, Any]:
         """GET /smarthome/access/{id} → детали двери.
 
-        В отличие от списка, отдаёт MJPEG-поток встроенной камеры домофона
-        (`video`, `videoType`) — у каждой двери своя камера.
+        В отличие от списка, содержит ссылки встроенной камеры домофона:
+        `video` (MJPEG или плеер), `videoType` и `image` (снимок).
         """
         data = await self._request(
             "GET",

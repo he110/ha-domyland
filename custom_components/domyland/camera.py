@@ -12,7 +12,7 @@ from homeassistant.helpers.aiohttp_client import (
 )
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import async_get_mjpeg_frame
+from .api import async_get_mjpeg_frame, uses_door_frames
 from .const import DOMAIN
 from .coordinator import DomylandConfigEntry, DomylandCoordinator
 from .entity import DomylandBuildingEntity
@@ -53,7 +53,7 @@ async def async_setup_entry(
 
 
 class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
-    """Общая логика MJPEG-камеры UJIN.
+    """Общая логика камер Domyland.
 
     Поток отдаётся как `multipart/x-mixed-replace` (чистый MJPEG), поэтому его
     проксируем в браузер напрямую, а НЕ через stream-компонент HA (тот рассчитан
@@ -86,7 +86,7 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Один кадр из MJPEG-потока (для превью и снапшотов)."""
+        """Один кадр из MJPEG-потока или JPEG для превью и снимков."""
         url = self._stream_url()
         if not url:
             return None
@@ -103,7 +103,6 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
         session = async_get_clientsession(self.hass)
         stream_coro = session.get(url, timeout=aiohttp.ClientTimeout(total=None))
         return await async_aiohttp_proxy_web(self.hass, request, stream_coro)
-
 
 
 class DomylandCamera(_DomylandBaseCamera):
@@ -126,7 +125,7 @@ class DomylandCamera(_DomylandBaseCamera):
 
 
 class DomylandDoorCamera(_DomylandBaseCamera):
-    """Встроенная камера домофона (GET /smarthome/access/{id} → video)."""
+    """Встроенная камера домофона (MJPEG или плеер BAS IP)."""
 
     def __init__(
         self, coordinator: DomylandCoordinator, building_id: int, door_id: int
@@ -141,4 +140,14 @@ class DomylandDoorCamera(_DomylandBaseCamera):
 
     def _stream_url(self) -> str | None:
         src = self._source()
-        return src.get("video") if src else None
+        if not src:
+            return None
+        return src.get("image") if uses_door_frames(src) else src.get("video")
+
+    async def handle_async_mjpeg_stream(
+        self, request: web.Request
+    ) -> web.StreamResponse | None:
+        """Собирать поток из снимков только пока открыт просмотр BAS IP."""
+        if (src := self._source()) and uses_door_frames(src):
+            return await self.handle_async_still_stream(request, 0.5)
+        return await super().handle_async_mjpeg_stream(request)
