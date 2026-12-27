@@ -18,6 +18,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_FRAME_BYTES = 2_000_000
 
 
 def camera_https_url(value: Any) -> SplitResult | None:
@@ -62,6 +63,20 @@ def uses_door_frames(detail: dict) -> bool:
     return path.rstrip("/").endswith("/watch")
 
 
+def _jpeg_end(data: bytearray, start: int) -> int:
+    """Пропустить сегменты заголовка JPEG: EXIF может содержать целую миниатюру."""
+    pos = start + 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF:
+        marker = data[pos + 1]
+        if marker in (0xDA, 0xD9):  # Начало скана или конец изображения.
+            break
+        length = int.from_bytes(data[pos + 2 : pos + 4], "big")
+        if length < 2:
+            return -1
+        pos += 2 + length
+    return data.find(b"\xff\xd9", pos)
+
+
 async def async_get_mjpeg_frame(
     session: aiohttp.ClientSession, url: str, *, preview: bool = False
 ) -> bytes | None:
@@ -77,16 +92,12 @@ async def async_get_mjpeg_frame(
             buffer = bytearray()
             async for chunk in resp.content.iter_chunked(4096):
                 buffer.extend(chunk)
-                if len(buffer) > 2_000_000:
-                    return None
-                if preview:
-                    # В EXIF может быть вложенный JPEG со своим маркером конца.
-                    continue
-                start = buffer.find(b"\xff\xd8")
-                if start != -1:
-                    end = buffer.find(b"\xff\xd9", start + 2)
-                    if end != -1:
+                if not preview and (start := buffer.find(b"\xff\xd8")) != -1:
+                    end = _jpeg_end(buffer, start)
+                    if end != -1 and end + 2 - start <= _MAX_FRAME_BYTES:
                         return bytes(memoryview(buffer)[start : end + 2])
+                if len(buffer) > _MAX_FRAME_BYTES:
+                    return None
             if preview and buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
                 return bytes(buffer)
     except (aiohttp.ClientError, TimeoutError):

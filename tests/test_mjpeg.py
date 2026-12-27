@@ -7,6 +7,8 @@ from custom_components.domyland.api import async_get_mjpeg_frame
 from custom_components.domyland.camera import DomylandCamera
 from custom_components.domyland.coordinator import DomylandCoordinator
 
+WITH_THUMBNAIL = b"\xff\xd8\xff\xe1\x00\x0c\xff\xd8thumb!\xff\xd9full image\xff\xd9"
+
 
 @pytest.fixture
 async def cctv(hass, aioclient_mock, make_coordinator, refresh, client, camera):
@@ -19,10 +21,27 @@ async def cctv(hass, aioclient_mock, make_coordinator, refresh, client, camera):
 
 
 async def test_ujin_preview(cctv, camera, aioclient_mock):
-    image = b"\xff\xd8\xff\xe1\x00\x0c\xff\xd8thumb!\xff\xd9full image\xff\xd9"
+    image = WITH_THUMBNAIL
     aioclient_mock.get(camera["image"], content=image, headers={"Content-Type": "image/jpeg"})
     assert await cctv.async_camera_image() == image
     assert aioclient_mock.call_count == 1
+
+
+async def test_mjpeg_fallback_ignores_embedded_thumbnail(cctv, camera, aioclient_mock):
+    aioclient_mock.get(camera["image"], status=403)
+    aioclient_mock.get(
+        camera["streamURL"], content=b"--part\r\n\r\n" + WITH_THUMBNAIL + b"\r\n--part"
+    )
+    assert await cctv.async_camera_image() == WITH_THUMBNAIL
+
+
+async def test_probe_accepts_large_frame_before_trailing_boundary(hass, aioclient_mock):
+    url = "https://video.ujin.tech/large"
+    frame = b"\xff\xd8" + b"x" * 1_999_950 + b"\xff\xd9"
+    aioclient_mock.get(
+        url, content=b"--frame\r\n\r\n" + frame + b"\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+    )
+    assert len(await async_get_mjpeg_frame(async_get_clientsession(hass), url) or b"") == len(frame)
 
 
 @pytest.mark.parametrize("failure", [
