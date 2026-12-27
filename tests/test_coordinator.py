@@ -15,6 +15,38 @@ from custom_components.domyland.const import DOMAIN
 from custom_components.domyland.lock import DomylandDoorLock
 
 
+async def test_disabled_building_skips_polling_until_enabled(
+    hass, entry, make_coordinator, refresh, client, place, door, camera, mjpeg_frame
+):
+    client.get_access_points.return_value = [door]
+    client.get_cameras.return_value = [camera]
+    await refresh(await make_coordinator())
+
+    registry = dr.async_get(hass)
+    device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, "building_11")}
+    )
+    registry.async_update_device(device.id, disabled_by=dr.DeviceEntryDisabler.USER)
+    client.reset_mock()
+    client.get_places.return_value.append({**place, "buildingId": 12, "id": 102})
+    client.get_access_points.return_value = []
+    client.get_cameras.return_value = []
+
+    coordinator = await make_coordinator()
+    current = await refresh(coordinator)
+    assert set(current) == {12}
+    client.get_access_points.assert_awaited_once_with(102, 12)
+    client.get_cameras.assert_awaited_once_with(102, 12)
+    client.get_access_detail.assert_not_awaited()
+    mjpeg_frame.assert_not_awaited()
+
+    registry.async_update_device(device.id, disabled_by=None)
+    restored = await refresh(coordinator)
+    assert set(restored[11].door_cameras) == {21}
+    assert restored[11].cameras == {31: camera}
+    mjpeg_frame.assert_awaited_once()
+
+
 async def test_empty_discovery_recovers_only_freshly_verified_sources(
     make_coordinator, refresh, client, door, camera, mjpeg_frame
 ):

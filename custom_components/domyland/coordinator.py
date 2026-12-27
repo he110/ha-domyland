@@ -6,7 +6,6 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -22,6 +21,9 @@ from .api import (
     DomylandAuthError,
     DomylandError,
     async_get_mjpeg_frame,
+    camera_https_url,
+    is_ujin_url,
+    uses_door_frames,
 )
 from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION, UPDATE_INTERVAL
 
@@ -41,7 +43,7 @@ class BuildingData:
     place_address: str
     doors: dict[int, dict[str, Any]] = field(default_factory=dict)
     cameras: dict[int, dict[str, Any]] = field(default_factory=dict)
-    # Встроенные камеры домофонов (door_id → детали с полем `video`).
+    # Встроенные камеры домофонов (door_id → свежие детали двери).
     door_cameras: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -176,18 +178,7 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
                 or ("image" in camera and not isinstance(camera["image"], str))
             ):
                 raise ValueError("Неверные данные камеры")
-            parsed = urlparse(url)
-            host = parsed.hostname or ""
-            if (
-                parsed.scheme != "https"
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.port not in (None, 443)
-                or not any(
-                    host == domain or host.endswith(f".{domain}")
-                    for domain in ("ujin.tech", "mysmartflat.ru")
-                )
-            ):
+            if not is_ujin_url(url):
                 raise ValueError("Ожидалась HTTPS-ссылка потока UJIN")
             ids.add(camera_id)
         # Валидация всего архива завершается до первого изменения хранилища.
@@ -203,10 +194,16 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
         except DomylandError as err:
             raise UpdateFailed(str(err)) from err
 
+        devices = dr.async_get(self.hass)
         buildings: dict[int, BuildingData] = {}
         for place in places:
             building_id = place.get("buildingId")
             if building_id is None:
+                continue
+            device = devices.async_get_device(
+                identifiers={(DOMAIN, f"building_{building_id}")}
+            )
+            if device is not None and device.disabled_by is not None:
                 continue
             existing = buildings.get(building_id)
             is_flat = place.get("placeTypeId") == 1
@@ -270,8 +267,14 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
             source = {**building.doors.get(door_id, {}), **detail, "id": door_id}
             building.doors[door_id] = source
             self._remember(building.building_id, "doors", source)
-            if self.enable_cameras and detail.get("video"):
-                building.door_cameras[door_id] = detail
+            if not self.enable_cameras:
+                return
+            if uses_door_frames(detail):
+                if camera_https_url(detail.get("image")) is None:
+                    return
+            elif not detail.get("video"):
+                return
+            building.door_cameras[door_id] = detail
 
         results = await asyncio.gather(
             *(_one(door_id) for door_id in to_check), return_exceptions=True

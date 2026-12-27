@@ -23,6 +23,7 @@ from .api import DomylandApiClient, DomylandAuthError, DomylandError
 from .const import (
     CONF_CUSTOMER_ID,
     CONF_CUSTOMER_NAME,
+    CONF_ENABLE_BAS_IP_WEBRTC,
     CONF_ENABLE_CAMERAS,
     CONF_JWT,
     CONF_YANDEX_TOKEN,
@@ -177,9 +178,11 @@ class DomylandOptionsFlow(OptionsFlow):
         current = self.config_entry.options.get(
             CONF_ENABLE_CAMERAS, DEFAULT_ENABLE_CAMERAS
         )
+        webrtc = self.config_entry.options.get(CONF_ENABLE_BAS_IP_WEBRTC, False)
         camera_backup = ""
         if user_input is not None:
             current = user_input[CONF_ENABLE_CAMERAS]
+            webrtc = user_input[CONF_ENABLE_BAS_IP_WEBRTC]
             camera_backup = user_input.get(CONF_CAMERA_BACKUP, "")
             if camera_backup != "":
                 try:
@@ -192,15 +195,17 @@ class DomylandOptionsFlow(OptionsFlow):
                 except (ValueError, TypeError, KeyError):
                     errors[CONF_CAMERA_BACKUP] = "invalid_camera_backup"
             if not errors:
-                return self.async_create_entry(
-                    data={CONF_ENABLE_CAMERAS: current}
-                )
+                options = {CONF_ENABLE_CAMERAS: current}
+                if webrtc:
+                    options[CONF_ENABLE_BAS_IP_WEBRTC] = True
+                return self.async_create_entry(data=options)
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_ENABLE_CAMERAS, default=current): bool,
+                    vol.Required(CONF_ENABLE_BAS_IP_WEBRTC, default=webrtc): bool,
                     vol.Optional(
                         CONF_CAMERA_BACKUP, default=camera_backup
                     ): TextSelector(TextSelectorConfig(multiline=True)),

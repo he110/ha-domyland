@@ -4,7 +4,71 @@ import pytest
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from custom_components.domyland.api import async_get_mjpeg_frame
+from custom_components.domyland.camera import DomylandCamera
 from custom_components.domyland.coordinator import DomylandCoordinator
+
+WITH_THUMBNAIL = b"\xff\xd8\xff\xe1\x00\x0c\xff\xd8thumb!\xff\xd9full image\xff\xd9"
+
+
+@pytest.fixture
+async def cctv(hass, aioclient_mock, make_coordinator, refresh, client, camera):
+    client.get_cameras.return_value = [camera]
+    coordinator = await make_coordinator()
+    await refresh(coordinator)
+    entity = DomylandCamera(coordinator, 11, 31)
+    entity.hass = hass
+    return entity
+
+
+async def test_ujin_preview(cctv, camera, aioclient_mock):
+    image = WITH_THUMBNAIL
+    aioclient_mock.get(camera["image"], content=image, headers={"Content-Type": "image/jpeg"})
+    assert await cctv.async_camera_image() == image
+    assert aioclient_mock.call_count == 1
+
+
+async def test_mjpeg_fallback_ignores_embedded_thumbnail(cctv, camera, aioclient_mock):
+    aioclient_mock.get(camera["image"], status=403)
+    aioclient_mock.get(
+        camera["streamURL"], content=b"--part\r\n\r\n" + WITH_THUMBNAIL + b"\r\n--part"
+    )
+    assert await cctv.async_camera_image() == WITH_THUMBNAIL
+
+
+async def test_probe_accepts_large_frame_before_trailing_boundary(hass, aioclient_mock):
+    url = "https://video.ujin.tech/large"
+    frame = b"\xff\xd8" + b"x" * 1_999_950 + b"\xff\xd9"
+    aioclient_mock.get(
+        url, content=b"--frame\r\n\r\n" + frame + b"\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+    )
+    assert len(await async_get_mjpeg_frame(async_get_clientsession(hass), url) or b"") == len(frame)
+
+
+@pytest.mark.parametrize("failure", [
+    {"status": 403}, {"status": 302}, {"exc": TimeoutError()},
+    {"content": b"<html>not an image</html>"},
+    {"content": b"\xff\xd8" + b"x" * 2_000_000 + b"\xff\xd9"},
+])
+async def test_ujin_preview_failure_falls_back_to_stream(
+    cctv, camera, aioclient_mock, failure
+):
+    aioclient_mock.get(camera["image"], **failure)
+    aioclient_mock.get(camera["streamURL"], content=b"--part\r\n\xff\xd8live\xff\xd9")
+    assert await cctv.async_camera_image() == b"\xff\xd8live\xff\xd9"
+    assert [str(call[1]) for call in aioclient_mock.mock_calls] == [
+        camera["image"], camera["streamURL"]
+    ]
+
+
+@pytest.mark.parametrize("image", [
+    None, "http://ujin.tech/preview", "https://ujin.tech.invalid/preview",
+    "https://ujin.tech@127.0.0.1/preview", "https://video.mysmartflat.ru:8443/preview",
+])
+async def test_skip_untrusted_or_missing_preview(cctv, camera, aioclient_mock, image):
+    camera["image"] = image
+    aioclient_mock.get(camera["streamURL"], content=b"\xff\xd8live\xff\xd9")
+    assert await cctv.async_camera_image() == b"\xff\xd8live\xff\xd9"
+    assert aioclient_mock.call_count == 1
 
 
 @pytest.mark.parametrize(
