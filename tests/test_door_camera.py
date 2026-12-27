@@ -16,7 +16,7 @@ from homeassistant.components.camera import (
     WebRTCError,
 )
 from homeassistant.components.camera.const import StreamType
-from homeassistant.helpers.aiohttp_client import async_aiohttp_proxy_web, async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from webrtc_models import RTCIceCandidateInit
 
 from custom_components.domyland.camera import DomylandDoorCamera
@@ -102,7 +102,7 @@ async def test_frame_without_player_still_works(door_camera, client, refresh, ai
 async def test_existing_mjpeg_is_proxied_directly(
     door_camera, client, refresh, aioclient_mock, video_type
 ):
-    url = "https://video.ujin.tech/synthetic/door-21"
+    url = "https://video.example.org/synthetic/door-21"
     client.get_access_detail.return_value.update(videoType=video_type, video=url)
     await refresh(door_camera.coordinator)
     aioclient_mock.get(
@@ -126,13 +126,22 @@ async def test_slow_door_stream_still_proxies_live_mjpeg(
         video, content=b"--part\r\n\r\n" + JPEG + b"\r\n--part--\r\n",
         headers={"Content-Type": "multipart/x-mixed-replace; boundary=part"},
     )
-    with patch(
-        "custom_components.domyland.camera.async_aiohttp_proxy_web",
-        wraps=async_aiohttp_proxy_web,
-    ) as proxy:
-        response = await door_camera.handle_async_mjpeg_stream(make_mocked_request("GET", "/"))
+    request = make_mocked_request("GET", "/")
+    request.transport.is_closing.return_value = False
+
+    async def close_viewer(data):
+        assert JPEG in data
+        request.transport.is_closing.return_value = True
+
+    request.writer.write = AsyncMock(side_effect=close_viewer)
+    session = async_get_clientsession(door_camera.hass)
+    with patch.object(session, "get", wraps=session.get) as get:
+        response = await door_camera.handle_async_mjpeg_stream(request)
     assert response.content_type == "multipart/x-mixed-replace"
-    assert proxy.await_args.kwargs.get("timeout", 10) >= 30
+    timeout = get.call_args.kwargs["timeout"]
+    assert timeout.total is None
+    assert timeout.sock_read == 30
+    assert get.call_args.kwargs["allow_redirects"] is False
     assert [str(call[1]) for call in aioclient_mock.mock_calls] == [video]
 
 

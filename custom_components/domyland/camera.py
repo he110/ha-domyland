@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import monotonic
 
 import aiohttp
 from aiohttp import web
@@ -20,7 +21,13 @@ from homeassistant.helpers.aiohttp_client import (
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from webrtc_models import RTCIceCandidateInit
 
-from .api import async_get_mjpeg_frame, camera_https_url, is_ujin_url, uses_door_frames
+from .api import (
+    async_get_mjpeg_frame,
+    async_mjpeg_frames,
+    camera_https_url,
+    is_ujin_url,
+    uses_door_frames,
+)
 from .const import CONF_ENABLE_BAS_IP_WEBRTC, DOMAIN, REQUEST_TIMEOUT
 from .coordinator import DomylandConfigEntry, DomylandCoordinator
 from .entity import DomylandBuildingEntity
@@ -64,10 +71,8 @@ async def async_setup_entry(
 class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
     """Общая логика камер Domyland.
 
-    Поток отдаётся как `multipart/x-mixed-replace` (чистый MJPEG), поэтому его
-    проксируем в браузер напрямую, а НЕ через stream-компонент HA (тот рассчитан
-    на RTSP/HLS и на MJPEG деградирует до покадрового опроса — рывки).
-    Подписанный URL перевыпускается координатором каждые N минут.
+    Отдаём MJPEG в браузер. Для каждого нового подключения к серверу камеры
+    берём свежую подписанную ссылку у координатора.
     """
 
     def __init__(
@@ -75,6 +80,12 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
     ) -> None:
         DomylandBuildingEntity.__init__(self, coordinator, building_id)
         Camera.__init__(self)
+        self._stream_stopped = False
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Прекратить передачу и повторные запросы при выгрузке камеры."""
+        self._stream_stopped = True
+        await super().async_will_remove_from_hass()
 
     def _source(self) -> dict | None:
         """Словарь с полями камеры (streamURL/video, title, image)."""
@@ -109,16 +120,68 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
     async def handle_async_mjpeg_stream(
         self, request: web.Request
     ) -> web.StreamResponse | None:
-        """Живой просмотр: проксируем MJPEG-мультипарт прямо в браузер."""
+        """Передавать MJPEG, сохраняя соединение с браузером при обрывах UJIN."""
         url = self._stream_url()
         if not url:
             return None
         session = async_get_clientsession(self.hass)
+        if is_ujin_url(url):
+            return await self._async_ujin_stream(request, session)
         stream_coro = session.get(url, timeout=aiohttp.ClientTimeout(total=None))
-        # UJIN иногда присылает заголовки через 20 с. Сам поток не ограничен по времени.
         return await async_aiohttp_proxy_web(
             self.hass, request, stream_coro, timeout=REQUEST_TIMEOUT
         )
+
+    async def _async_ujin_stream(
+        self, request: web.Request, session: aiohttp.ClientSession
+    ) -> web.StreamResponse | None:
+        """UJIN закрывает поток примерно через минуту, иногда посреди JPEG."""
+        response = web.StreamResponse(
+            headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame"}
+        )
+        timeout = aiohttp.ClientTimeout(
+            total=None, connect=REQUEST_TIMEOUT, sock_read=REQUEST_TIMEOUT
+        )
+        failures = 0
+        while failures < 3 and not self._stream_stopped:
+            if failures:
+                await asyncio.sleep(failures)
+            transport = request.transport
+            url = self._stream_url()
+            if (
+                not self.hass.is_running
+                or self._stream_stopped
+                or not self.available
+                or transport is None
+                or transport.is_closing()
+                or not url
+                or not is_ujin_url(url)
+            ):
+                break
+            failures += 1
+            try:
+                async with session.get(url, timeout=timeout, allow_redirects=False) as upstream:
+                    if upstream.status != 200:
+                        continue
+                    started = monotonic()
+                    async for frame in async_mjpeg_frames(upstream.content.iter_chunked(65536)):
+                        if self._stream_stopped or transport.is_closing() or not self.hass.is_running:
+                            return response if response.prepared else None
+                        if not response.prepared:
+                            await response.prepare(request)
+                        await response.write(
+                            b"--frame\r\nContent-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(frame)}\r\n\r\n".encode()
+                            + frame + b"\r\n"
+                        )
+                        if transport.is_closing():
+                            return response
+                        # После устойчивой передачи можно переподключаться без паузы.
+                        if monotonic() - started >= 5:
+                            failures = 0
+            except (aiohttp.ClientError, TimeoutError):
+                continue
+        return response if response.prepared else None
 
 
 class DomylandCamera(_DomylandBaseCamera):

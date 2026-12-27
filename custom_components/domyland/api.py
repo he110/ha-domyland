@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterable, AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
@@ -77,6 +79,24 @@ def _jpeg_end(data: bytearray, start: int) -> int:
     return data.find(b"\xff\xd9", pos)
 
 
+async def async_mjpeg_frames(chunks: AsyncIterable[bytes]) -> AsyncIterator[bytes]:
+    """Выдать целые кадры одного соединения. При обрыве отбросить остаток."""
+    buffer = bytearray()
+    async for chunk in chunks:
+        buffer.extend(chunk)
+        while (start := buffer.find(b"\xff\xd8")) != -1:
+            end = _jpeg_end(buffer, start)
+            if end == -1:
+                break
+            if end + 2 - start > _MAX_FRAME_BYTES:
+                return
+            frame = bytes(memoryview(buffer)[start : end + 2])
+            del buffer[: end + 2]
+            yield frame
+        if len(buffer) > _MAX_FRAME_BYTES:
+            return
+
+
 async def async_get_mjpeg_frame(
     session: aiohttp.ClientSession, url: str, *, preview: bool = False
 ) -> bytes | None:
@@ -89,16 +109,15 @@ async def async_get_mjpeg_frame(
         ) as resp:
             if resp.status != 200:
                 return None
+            if not preview:
+                async with aclosing(async_mjpeg_frames(resp.content.iter_chunked(4096))) as frames:
+                    return await anext(frames, None)
             buffer = bytearray()
             async for chunk in resp.content.iter_chunked(4096):
                 buffer.extend(chunk)
-                if not preview and (start := buffer.find(b"\xff\xd8")) != -1:
-                    end = _jpeg_end(buffer, start)
-                    if end != -1 and end + 2 - start <= _MAX_FRAME_BYTES:
-                        return bytes(memoryview(buffer)[start : end + 2])
                 if len(buffer) > _MAX_FRAME_BYTES:
                     return None
-            if preview and buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
+            if buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
                 return bytes(buffer)
     except (aiohttp.ClientError, TimeoutError):
         pass
