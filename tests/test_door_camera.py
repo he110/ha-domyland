@@ -16,7 +16,7 @@ from homeassistant.components.camera import (
     WebRTCError,
 )
 from homeassistant.components.camera.const import StreamType
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_aiohttp_proxy_web, async_get_clientsession
 from webrtc_models import RTCIceCandidateInit
 
 from custom_components.domyland.camera import DomylandDoorCamera
@@ -113,6 +113,38 @@ async def test_existing_mjpeg_is_proxied_directly(
     response = await door_camera.handle_async_mjpeg_stream(make_mocked_request("GET", "/"))
     assert response.content_type == "multipart/x-mixed-replace"
     assert aioclient_mock.call_count == 2
+
+
+async def test_slow_door_stream_still_proxies_live_mjpeg(
+    door_camera, client, refresh, aioclient_mock
+):
+    video = "https://video.mysmartflat.ru/door"
+    image = "https://cdn.mysmartflat.ru/preview"
+    client.get_access_detail.return_value.update(videoType="mjpeg", video=video, image=image)
+    await refresh(door_camera.coordinator)
+    aioclient_mock.get(
+        video, content=b"--part\r\n\r\n" + JPEG + b"\r\n--part--\r\n",
+        headers={"Content-Type": "multipart/x-mixed-replace; boundary=part"},
+    )
+    with patch(
+        "custom_components.domyland.camera.async_aiohttp_proxy_web",
+        wraps=async_aiohttp_proxy_web,
+    ) as proxy:
+        response = await door_camera.handle_async_mjpeg_stream(make_mocked_request("GET", "/"))
+    assert response.content_type == "multipart/x-mixed-replace"
+    assert proxy.await_args.kwargs.get("timeout", 10) >= 30
+    assert [str(call[1]) for call in aioclient_mock.mock_calls] == [video]
+
+
+async def test_ujin_door_preview(door_camera, client, refresh, aioclient_mock):
+    image = "https://cdn.mysmartflat.ru/preview"
+    client.get_access_detail.return_value.update(
+        videoType="mjpeg", video="https://video.mysmartflat.ru/door", image=image
+    )
+    await refresh(door_camera.coordinator)
+    aioclient_mock.get(image, content=JPEG)
+    assert await door_camera.async_camera_image() == JPEG
+    assert aioclient_mock.call_count == 1
 
 
 @pytest.fixture

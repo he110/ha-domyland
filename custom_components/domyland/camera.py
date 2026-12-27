@@ -20,8 +20,8 @@ from homeassistant.helpers.aiohttp_client import (
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from webrtc_models import RTCIceCandidateInit
 
-from .api import async_get_mjpeg_frame, camera_https_url, uses_door_frames
-from .const import CONF_ENABLE_BAS_IP_WEBRTC, DOMAIN
+from .api import async_get_mjpeg_frame, camera_https_url, is_ujin_url, uses_door_frames
+from .const import CONF_ENABLE_BAS_IP_WEBRTC, DOMAIN, REQUEST_TIMEOUT
 from .coordinator import DomylandConfigEntry, DomylandCoordinator
 from .entity import DomylandBuildingEntity
 from .webrtc import IntercomSession
@@ -100,6 +100,10 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
         if not url:
             return None
         session = async_get_clientsession(self.hass)
+        image = (self._source() or {}).get("image")
+        if image != url and is_ujin_url(image):
+            if frame := await async_get_mjpeg_frame(session, image, preview=True):
+                return frame
         return await async_get_mjpeg_frame(session, url)
 
     async def handle_async_mjpeg_stream(
@@ -111,7 +115,10 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
             return None
         session = async_get_clientsession(self.hass)
         stream_coro = session.get(url, timeout=aiohttp.ClientTimeout(total=None))
-        return await async_aiohttp_proxy_web(self.hass, request, stream_coro)
+        # UJIN иногда присылает заголовки через 20 с. Сам поток не ограничен по времени.
+        return await async_aiohttp_proxy_web(
+            self.hass, request, stream_coro, timeout=REQUEST_TIMEOUT
+        )
 
 
 class DomylandCamera(_DomylandBaseCamera):

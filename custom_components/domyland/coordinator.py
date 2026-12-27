@@ -6,7 +6,6 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -23,6 +22,7 @@ from .api import (
     DomylandError,
     async_get_mjpeg_frame,
     camera_https_url,
+    is_ujin_url,
     uses_door_frames,
 )
 from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION, UPDATE_INTERVAL
@@ -178,18 +178,7 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
                 or ("image" in camera and not isinstance(camera["image"], str))
             ):
                 raise ValueError("Неверные данные камеры")
-            parsed = urlparse(url)
-            host = parsed.hostname or ""
-            if (
-                parsed.scheme != "https"
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.port not in (None, 443)
-                or not any(
-                    host == domain or host.endswith(f".{domain}")
-                    for domain in ("ujin.tech", "mysmartflat.ru")
-                )
-            ):
+            if not is_ujin_url(url):
                 raise ValueError("Ожидалась HTTPS-ссылка потока UJIN")
             ids.add(camera_id)
         # Валидация всего архива завершается до первого изменения хранилища.
@@ -211,7 +200,9 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
             building_id = place.get("buildingId")
             if building_id is None:
                 continue
-            device = devices.async_get_device(identifiers={(DOMAIN, f"building_{building_id}")})
+            device = devices.async_get_device(
+                identifiers={(DOMAIN, f"building_{building_id}")}
+            )
             if device is not None and device.disabled_by is not None:
                 continue
             existing = buildings.get(building_id)

@@ -38,6 +38,18 @@ def camera_https_url(value: Any) -> SplitResult | None:
     return None
 
 
+def is_ujin_url(value: Any) -> bool:
+    """Разрешённые источники UJIN, включая ссылки из личного архива."""
+    url = camera_https_url(value)
+    if url is None or url.port not in (None, 443):
+        return False
+    host = url.hostname or ""
+    return any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in ("ujin.tech", "mysmartflat.ru")
+    )
+
+
 def uses_door_frames(detail: dict) -> bool:
     """У BAS IP /watch открывает HTML-плеер; у других камер возможен прямой MJPEG."""
     video_type = detail.get("videoType")
@@ -51,13 +63,13 @@ def uses_door_frames(detail: dict) -> bool:
 
 
 async def async_get_mjpeg_frame(
-    session: aiohttp.ClientSession, url: str
+    session: aiohttp.ClientSession, url: str, *, preview: bool = False
 ) -> bytes | None:
     """Прочитать JPEG из одиночного снимка или MJPEG-потока."""
     try:
         async with session.get(
             url,
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=2 if preview else 10),
             allow_redirects=False,
         ) as resp:
             if resp.status != 200:
@@ -65,13 +77,18 @@ async def async_get_mjpeg_frame(
             buffer = bytearray()
             async for chunk in resp.content.iter_chunked(4096):
                 buffer.extend(chunk)
+                if len(buffer) > 2_000_000:
+                    return None
+                if preview:
+                    # В EXIF может быть вложенный JPEG со своим маркером конца.
+                    continue
                 start = buffer.find(b"\xff\xd8")
                 if start != -1:
                     end = buffer.find(b"\xff\xd9", start + 2)
                     if end != -1:
                         return bytes(memoryview(buffer)[start : end + 2])
-                if len(buffer) > 2_000_000:
-                    break
+            if preview and buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
+                return bytes(buffer)
     except (aiohttp.ClientError, TimeoutError):
         pass
     return None
