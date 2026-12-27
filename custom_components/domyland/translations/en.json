@@ -37,7 +37,7 @@
           "camera_backup": "Camera backup (JSON)"
         },
         "data_description": {
-          "enable_bas_ip_webrtc": "Experimental. Requires go2rtc with WebRTC support. If video does not start, turn this off to view a sequence of snapshots.",
+          "enable_bas_ip_webrtc": "Experimental. Your browser receives video directly from the intercom server. If video does not start, turn this off to return to snapshots.",
           "camera_backup": "The JSON must contain building_id and a cameras list. Each camera needs id, title and streamURL; image is optional. The building must be available in your account. URLs are saved only in the integration's local storage, not in its options."
         }
       }

@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import aiohttp
 from aiohttp import web
-from homeassistant.components.camera import Camera, CameraEntityFeature
-from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
+from homeassistant.components.camera import (
+    Camera,
+    CameraEntityFeature,
+    WebRTCError,
+    WebRTCSendMessage,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import (
     async_aiohttp_proxy_web,
     async_get_clientsession,
 )
-from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from webrtc_models import RTCIceCandidateInit
 
 from .api import async_get_mjpeg_frame, camera_https_url, uses_door_frames
 from .const import CONF_ENABLE_BAS_IP_WEBRTC, DOMAIN
 from .coordinator import DomylandConfigEntry, DomylandCoordinator
 from .entity import DomylandBuildingEntity
+from .webrtc import IntercomSession
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: DomylandConfigEntry,
-    async_add_entities: AddConfigEntryEntitiesCallback,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Создать камеры: общедомовые + встроенные в домофоны. Следим за новыми."""
     coordinator = entry.runtime_data
@@ -136,6 +144,7 @@ class DomylandDoorCamera(_DomylandBaseCamera):
         self._webrtc_enabled = coordinator.config_entry.options.get(
             CONF_ENABLE_BAS_IP_WEBRTC, False
         )
+        self._sessions: dict[str, IntercomSession] = {}
         self._attr_unique_id = f"{DOMAIN}_access_camera_{door_id}"
 
     def _source(self) -> dict | None:
@@ -156,8 +165,8 @@ class DomylandDoorCamera(_DomylandBaseCamera):
             return await self.handle_async_still_stream(request, 0.5)
         return await super().handle_async_mjpeg_stream(request)
 
-    def _webrtc_source(self) -> str | None:
-        """Передать go2rtc свежую подписанную ссылку, сохранив параметры запроса."""
+    def _signaling_url(self) -> str | None:
+        """Адрес только для WSS в памяти HA. Не отдавать его через stream_source."""
         src = self._source()
         if not self._webrtc_enabled or not src or not uses_door_frames(src):
             return None
@@ -165,23 +174,52 @@ class DomylandDoorCamera(_DomylandBaseCamera):
         if url is None or not url.path.rstrip("/").endswith("/watch"):
             return None
         path = url.path.rstrip("/").removesuffix("watch") + "go2rtc_ws"
-        return "webrtc:" + url._replace(scheme="wss", path=path).geturl()
+        return url._replace(scheme="wss", path=path).geturl()
 
     @property
     def supported_features(self) -> CameraEntityFeature:
-        """Без совместимого провайдера HA должен открыть покадровый просмотр."""
-        source = self._webrtc_source()
-        if source and any(
-            provider.async_is_supported(source)
-            for provider in self.hass.data.get(DATA_WEBRTC_PROVIDERS, ())
-        ):
+        """Без ссылки на плеер остаётся покадровый просмотр."""
+        if self._signaling_url():
             return CameraEntityFeature.STREAM
         return CameraEntityFeature(0)
 
-    async def stream_source(self) -> str | None:
-        """Источник WebRTC для провайдера Home Assistant."""
-        return self._webrtc_source()
+    async def async_handle_async_webrtc_offer(
+        self, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
+    ) -> None:
+        """Открыть отдельный канал сигнализации для каждого зрителя."""
+        if not (url := self._signaling_url()):
+            send_message(WebRTCError("webrtc_offer_failed", "BAS IP WebRTC unavailable"))
+            return
+        self.close_webrtc_session(session_id)
+        session = IntercomSession()
+        self._sessions[session_id] = session
+        session.task = self.coordinator.config_entry.async_create_background_task(
+            self.hass,
+            session.run(async_get_clientsession(self.hass), url, offer_sdp, send_message),
+            "Domyland WebRTC",
+        )
 
-    async def async_create_stream(self) -> None:
-        """PyAV не поддерживает схему webrtc:; не передавать ему ссылку для HLS."""
-        return None
+        def finished(_: asyncio.Task) -> None:
+            if self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id)
+
+        session.task.add_done_callback(finished)
+
+    async def async_on_webrtc_candidate(
+        self, session_id: str, candidate: RTCIceCandidateInit
+    ) -> None:
+        """ICE-кандидаты могут прийти ещё до установки WSS-соединения."""
+        if session := self._sessions.get(session_id):
+            session.add_candidate(candidate.candidate)
+
+    @callback
+    def close_webrtc_session(self, session_id: str) -> None:
+        """Прекратить обмен при закрытии просмотра."""
+        if session := self._sessions.pop(session_id, None):
+            session.task.cancel()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Закрыть соединения при отключении камеры или смене настроек."""
+        for session_id in list(self._sessions):
+            self.close_webrtc_session(session_id)
+        await super().async_will_remove_from_hass()

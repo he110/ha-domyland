@@ -1,11 +1,23 @@
 """Domyland door camera media selection using synthetic signed URLs."""
 
-from unittest.mock import create_autospec, patch
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import WSMessage, WSMsgType
 from aiohttp.test_utils import make_mocked_request
-from homeassistant.components.camera import CameraEntityFeature, CameraWebRTCProvider
-from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
+from homeassistant.components.camera import (
+    DATA_COMPONENT,
+    CameraEntityFeature,
+    WebRTCAnswer,
+    WebRTCCandidate,
+    WebRTCError,
+)
+from homeassistant.components.camera.const import StreamType
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from webrtc_models import RTCIceCandidateInit
 
 from custom_components.domyland.camera import DomylandDoorCamera
 
@@ -28,7 +40,7 @@ async def door_camera(hass, aioclient_mock, make_coordinator, refresh, client, d
     return camera
 
 
-@pytest.mark.parametrize("video_type", ["1", 1])
+@pytest.mark.parametrize("video_type", ["1", 1, 1.0])
 async def test_door_snapshot(
     door_camera, client, refresh, aioclient_mock, inventory_store, video_type
 ):
@@ -86,7 +98,7 @@ async def test_frame_without_player_still_works(door_camera, client, refresh, ai
     assert await door_camera.async_camera_image() == JPEG
 
 
-@pytest.mark.parametrize("video_type", ["mjpeg", None, "1"])
+@pytest.mark.parametrize("video_type", ["mjpeg", None, "1", True])
 async def test_existing_mjpeg_is_proxied_directly(
     door_camera, client, refresh, aioclient_mock, video_type
 ):
@@ -115,10 +127,10 @@ async def test_webrtc_off_by_default(door_camera):
     assert not door_camera.supported_features
 
 
-async def test_webrtc_source(webrtc, door_camera, client, refresh, aioclient_mock):
-    assert await door_camera.stream_source() == (
-        "webrtc:wss://video.example.org/stream/intercom/abc/go2rtc_ws?stream_auth_token=first"
-    )
+async def test_webrtc_source(webrtc, door_camera, client, refresh, aioclient_mock, hass):
+    assert await door_camera.stream_source() is None
+    assert door_camera.supported_features == CameraEntityFeature.STREAM
+    assert door_camera.camera_capabilities.frontend_stream_types == {StreamType.WEB_RTC}
     client.get_access_detail.return_value = {
         **client.get_access_detail.return_value,
         "videoType": 1,
@@ -126,10 +138,19 @@ async def test_webrtc_source(webrtc, door_camera, client, refresh, aioclient_moc
         "?stream_auth_token=next&extra=a%2Bb%2Fc&extra=watch",
     }
     await refresh(door_camera.coordinator)
-    assert await door_camera.stream_source() == (
-        "webrtc:wss://video.example.org:8443/stream/intercom/abc/go2rtc_ws"
+    expected = (
+        "wss://video.example.org:8443/stream/intercom/abc/go2rtc_ws"
         "?stream_auth_token=next&extra=a%2Bb%2Fc&extra=watch"
     )
+    messages = asyncio.Queue()
+    with patch.object(
+        async_get_clientsession(hass), "ws_connect", side_effect=TimeoutError(expected)
+    ) as connect:
+        await door_camera.async_handle_async_webrtc_offer("sdp", "id", messages.put_nowait)
+        error = await asyncio.wait_for(messages.get(), 2)
+        assert isinstance(error, WebRTCError)
+        assert "stream_auth_token" not in str(error)
+        assert str(connect.call_args.args[0]) == expected
     aioclient_mock.get(FRAME, content=JPEG)
     assert await door_camera.async_camera_image() == JPEG
 
@@ -151,26 +172,85 @@ async def test_invalid_player_is_not_a_webrtc_source(
     assert not door_camera.supported_features
 
 
-async def test_only_advertise_webrtc_with_compatible_provider(
-    webrtc, door_camera, hass, client, refresh,
+@pytest.mark.parametrize("stop", ["unsubscribe", "unload", "error"])
+async def test_direct_signaling(webrtc, door_camera, hass, caplog, stop):
+    connected = asyncio.Event()
+    closed = asyncio.Event()
+    incoming, outgoing, browser = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+
+    async def receive():
+        while True:
+            data = await incoming.get()
+            yield WSMessage(WSMsgType.TEXT, json.dumps(data), None)
+
+    @asynccontextmanager
+    async def connect(url):
+        assert str(url) == "wss://video.example.org/stream/intercom/abc/go2rtc_ws?stream_auth_token=first"
+        await connected.wait()
+        socket = AsyncMock()
+        socket.send_json.side_effect = outgoing.put_nowait
+        socket.__aiter__.side_effect = receive
+        try:
+            yield socket
+        finally:
+            closed.set()
+
+    with patch.object(async_get_clientsession(hass), "ws_connect", connect):
+        async with asyncio.timeout(3):
+            await door_camera.async_handle_async_webrtc_offer("offer", "a", browser.put_nowait)
+            for session_id in ("other", "a"):
+                await door_camera.async_on_webrtc_candidate(
+                    session_id, RTCIceCandidateInit("ice-" + session_id)
+                )
+            connected.set()
+            assert await outgoing.get() == {"type": "webrtc/offer", "value": "offer"}
+            assert await outgoing.get() == {"type": "webrtc/candidate", "value": "ice-a"}
+            if stop == "error":
+                incoming.put_nowait({"type": "error", "value": WATCH})
+                error = await browser.get()
+                assert isinstance(error, WebRTCError)
+                assert "stream_auth_token" not in str(error) + caplog.text
+            else:
+                incoming.put_nowait({"type": "webrtc/answer", "value": "answer"})
+                incoming.put_nowait({"type": "webrtc/candidate", "value": "remote"})
+                assert await browser.get() == WebRTCAnswer("answer")
+                assert await browser.get() == WebRTCCandidate(RTCIceCandidateInit("remote"))
+                await door_camera.async_on_webrtc_candidate("a", RTCIceCandidateInit("late"))
+                assert await outgoing.get() == {"type": "webrtc/candidate", "value": "late"}
+                if stop == "unsubscribe":
+                    door_camera.close_webrtc_session("a")
+                else:
+                    await door_camera.async_will_remove_from_hass()
+            await closed.wait()
+            await door_camera.async_on_webrtc_candidate("a", RTCIceCandidateInit("ignored"))
+            assert outgoing.empty() and browser.empty()
+
+
+async def test_ha_camera_switches_mode_without_a_local_provider(
+    hass, aioclient_mock, entry, client, door
 ):
-    provider = create_autospec(CameraWebRTCProvider, instance=True)
-    provider.async_is_supported.side_effect = lambda url: url.startswith("webrtc:wss:")
-    hass.data[DATA_WEBRTC_PROVIDERS] = {provider}
-    await door_camera.async_refresh_providers(write_state=False)
-    assert door_camera.supported_features == CameraEntityFeature.STREAM
-    assert door_camera.webrtc_provider is provider
-    assert await door_camera.async_create_stream() is None  # No PyAV/HLS for webrtc: URLs.
-
-    hass.data[DATA_WEBRTC_PROVIDERS].clear()
-    await door_camera.async_refresh_providers(write_state=False)
-    assert not door_camera.supported_features
-    assert door_camera.webrtc_provider is None
-    assert door_camera.available
-
-    hass.data[DATA_WEBRTC_PROVIDERS].add(provider)
-    client.get_access_detail.return_value.update(videoType="mjpeg")
-    await refresh(door_camera.coordinator)
-    await door_camera.async_refresh_providers(write_state=False)
-    assert await door_camera.stream_source() is None
-    assert not door_camera.supported_features
+    client.get_access_points.return_value = [door]
+    client.get_access_detail.return_value = {
+        **door, "videoType": 1, "video": WATCH, "image": FRAME,
+    }
+    with patch("custom_components.domyland.DomylandApiClient", return_value=client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        try:
+            (state,) = hass.states.async_all("camera")
+            for enabled in (True, False):
+                initial = await hass.config_entries.options.async_init(entry.entry_id)
+                await hass.config_entries.options.async_configure(
+                    initial["flow_id"],
+                    user_input={"enable_cameras": True, "enable_bas_ip_webrtc": enabled},
+                )
+                await hass.async_block_till_done()
+                camera = hass.data[DATA_COMPONENT].get_entity(state.entity_id)
+                assert camera.unique_id == "domyland_access_camera_21"
+                assert camera.camera_capabilities.frontend_stream_types == (
+                    {StreamType.WEB_RTC} if enabled else set()
+                )
+                assert await camera.stream_source() is None
+                assert "stream_auth_token" not in str(hass.states.get(state.entity_id).attributes)
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)

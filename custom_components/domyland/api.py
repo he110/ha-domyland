@@ -40,7 +40,8 @@ def camera_https_url(value: Any) -> SplitResult | None:
 
 def uses_door_frames(detail: dict) -> bool:
     """У BAS IP /watch открывает HTML-плеер; у других камер возможен прямой MJPEG."""
-    if str(detail.get("videoType")) != "1":
+    video_type = detail.get("videoType")
+    if isinstance(video_type, bool) or video_type not in ("1", 1):
         return False
     video = detail.get("video")
     if not isinstance(video, str) or not video:
