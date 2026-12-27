@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from time import monotonic
 
 import aiohttp
@@ -81,10 +83,13 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
         DomylandBuildingEntity.__init__(self, coordinator, building_id)
         Camera.__init__(self)
         self._stream_stopped = False
+        self._upstreams: set[aiohttp.ClientResponse] = set()
 
     async def async_will_remove_from_hass(self) -> None:
         """Прекратить передачу и повторные запросы при выгрузке камеры."""
         self._stream_stopped = True
+        for upstream in self._upstreams:
+            upstream.close()
         await super().async_will_remove_from_hass()
 
     def _source(self) -> dict | None:
@@ -132,6 +137,43 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
             self.hass, request, stream_coro, timeout=REQUEST_TIMEOUT
         )
 
+    def _active_ujin_url(self, request: web.Request) -> str | None:
+        """Проверить, что просмотр открыт и камера всё ещё доступна у UJIN."""
+        transport = request.transport
+        if (
+            self._stream_stopped
+            or not self.hass.is_running
+            or transport is None
+            or transport.is_closing()
+            or not self.available
+        ):
+            return None
+        url = self._stream_url()
+        return url if is_ujin_url(url) else None
+
+    async def _async_ujin_frames(
+        self, session: aiohttp.ClientSession, url: str
+    ) -> AsyncGenerator[bytes]:
+        """Ограничить время ожидания целого кадра, даже если приходят служебные байты."""
+        timeout = aiohttp.ClientTimeout(
+            total=None, connect=REQUEST_TIMEOUT, sock_read=REQUEST_TIMEOUT
+        )
+        async with session.get(url, timeout=timeout, allow_redirects=False) as upstream:
+            if upstream.status != 200 or self._stream_stopped:
+                return
+            self._upstreams.add(upstream)
+            try:
+                frames = async_mjpeg_frames(upstream.content.iter_chunked(65536))
+                async with aclosing(frames):
+                    while not self._stream_stopped:
+                        async with asyncio.timeout(REQUEST_TIMEOUT):
+                            frame = await anext(frames, None)
+                        if frame is None:
+                            break
+                        yield frame
+            finally:
+                self._upstreams.discard(upstream)
+
     async def _async_ujin_stream(
         self, request: web.Request, session: aiohttp.ClientSession
     ) -> web.StreamResponse | None:
@@ -139,33 +181,18 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
         response = web.StreamResponse(
             headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame"}
         )
-        timeout = aiohttp.ClientTimeout(
-            total=None, connect=REQUEST_TIMEOUT, sock_read=REQUEST_TIMEOUT
-        )
         failures = 0
         while failures < 3 and not self._stream_stopped:
             if failures:
                 await asyncio.sleep(failures)
-            transport = request.transport
-            url = self._stream_url()
-            if (
-                not self.hass.is_running
-                or self._stream_stopped
-                or not self.available
-                or transport is None
-                or transport.is_closing()
-                or not url
-                or not is_ujin_url(url)
-            ):
+            if not (url := self._active_ujin_url(request)):
                 break
             failures += 1
             try:
-                async with session.get(url, timeout=timeout, allow_redirects=False) as upstream:
-                    if upstream.status != 200:
-                        continue
-                    started = monotonic()
-                    async for frame in async_mjpeg_frames(upstream.content.iter_chunked(65536)):
-                        if self._stream_stopped or transport.is_closing() or not self.hass.is_running:
+                async with aclosing(self._async_ujin_frames(session, url)) as frames:
+                    first_frame = None
+                    async for frame in frames:
+                        if not self._active_ujin_url(request):
                             return response if response.prepared else None
                         if not response.prepared:
                             await response.prepare(request)
@@ -174,10 +201,12 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
                             + f"Content-Length: {len(frame)}\r\n\r\n".encode()
                             + frame + b"\r\n"
                         )
-                        if transport.is_closing():
+                        if request.transport is None or request.transport.is_closing():
                             return response
                         # После устойчивой передачи можно переподключаться без паузы.
-                        if monotonic() - started >= 5:
+                        if first_frame is None:
+                            first_frame = monotonic()
+                        elif failures and monotonic() - first_frame >= 5:
                             failures = 0
             except (aiohttp.ClientError, TimeoutError):
                 continue

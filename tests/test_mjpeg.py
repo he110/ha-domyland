@@ -1,6 +1,8 @@
 """MJPEG frame extraction, streaming and inventory recovery."""
 
-from unittest.mock import AsyncMock, patch
+import asyncio
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 from aiohttp.test_utils import make_mocked_request
@@ -35,6 +37,14 @@ async def test_mjpeg_frames_split_markers_and_truncated_tail():
 
     frames = [frame async for frame in api.async_mjpeg_frames(chunks())]
     assert frames == [WITH_THUMBNAIL, LIVE]
+
+
+async def test_mjpeg_discards_cut_part_before_next_frame():
+    async def chunks():
+        yield b"--part\r\n\r\n\xff\xd8cut\r\n--part\r\nContent-Type: image/jpeg\r\n\r\n\xff"
+        yield WITH_THUMBNAIL[1:] + LIVE
+
+    assert [frame async for frame in api.async_mjpeg_frames(chunks())] == [WITH_THUMBNAIL, LIVE]
 
 
 @pytest.fixture
@@ -117,6 +127,51 @@ async def test_reconnect_stops_on_entity_removal(cctv, camera, aioclient_mock, v
     assert aioclient_mock.call_count == 1
 
 
+@pytest.mark.parametrize("unload", [True, False])
+async def test_pending_read_ends_on_unload_or_frame_timeout(cctv, viewer, unload):
+    """Keepalive bytes must not keep an empty stream alive."""
+    reading = asyncio.Event()
+    attempts = 0
+    released = 0
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        nonlocal attempts, released
+        attempts += 1
+        reader = aiohttp.StreamReader(Mock(_reading_paused=False), limit=65536)
+        reader.feed_data(b"--part\r\n\r\n\xff\xd8cut")
+        loop = asyncio.get_running_loop()
+        keepalives = [
+            loop.call_later(i / 1000, reader.feed_data, b"\r\n") for i in range(5, 65, 5)
+        ]
+        reading.set()
+        try:
+            yield Mock(status=200, content=reader, close=reader.feed_eof)
+        finally:
+            released += 1
+            for handle in keepalives:
+                handle.cancel()
+
+    session = async_get_clientsession(cctv.hass)
+    with (
+        patch.object(session, "get", stream),
+        patch("custom_components.domyland.camera.REQUEST_TIMEOUT", 30 if unload else 0.02),
+        patch("custom_components.domyland.camera.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        task = asyncio.create_task(cctv.handle_async_mjpeg_stream(viewer))
+        try:
+            await asyncio.wait_for(reading.wait(), 1)
+            if unload:
+                await cctv.async_will_remove_from_hass()
+            done, _ = await asyncio.wait([task], timeout=0.5)
+            assert task in done
+            assert task.result() is None
+            assert released == attempts == (1 if unload else 3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_healthy_streams_can_renew_more_than_three_times(
     cctv, camera, aioclient_mock, viewer
 ):
@@ -128,7 +183,7 @@ async def test_healthy_streams_can_renew_more_than_three_times(
 
     viewer.writer.write.side_effect = view
     with (
-        patch("custom_components.domyland.camera.monotonic", side_effect=[0, 0, 59] * 5),
+        patch("custom_components.domyland.camera.monotonic", side_effect=[0, 59] * 5),
         patch("custom_components.domyland.camera.asyncio.sleep", new_callable=AsyncMock) as delay,
     ):
         await cctv.handle_async_mjpeg_stream(viewer)
@@ -136,15 +191,37 @@ async def test_healthy_streams_can_renew_more_than_three_times(
     delay.assert_not_awaited()
 
 
-async def test_reconnect_rejects_changed_provider(cctv, camera, aioclient_mock, viewer):
+async def test_delayed_single_frames_do_not_reset_failures(cctv, camera, aioclient_mock, viewer):
     aioclient_mock.get(camera["streamURL"], headers=MJPEG, content=LIVE)
 
+    async def stop_runaway(_data):
+        if aioclient_mock.call_count > 3:
+            viewer.transport.is_closing.return_value = True
+
+    viewer.writer.write.side_effect = stop_runaway
+    with (
+        patch("custom_components.domyland.camera.monotonic", side_effect=range(0, 80, 10)),
+        patch("custom_components.domyland.camera.asyncio.sleep", new_callable=AsyncMock) as delay,
+    ):
+        await cctv.handle_async_mjpeg_stream(viewer)
+    assert aioclient_mock.call_count == 3
+    assert delay.await_count == 2
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_stream_stops_when_source_invalidated(cctv, camera, aioclient_mock, viewer, removed):
+    aioclient_mock.get(camera["streamURL"], headers=MJPEG, content=LIVE + LIVE)
+
     async def changed(_data):
-        camera["streamURL"] = "https://ujin.tech.invalid/other"
+        if removed:
+            cctv.coordinator.data.buildings[11].cameras.clear()
+        else:
+            camera["streamURL"] = "https://ujin.tech.invalid/other"
 
     viewer.writer.write.side_effect = changed
     with patch("custom_components.domyland.camera.asyncio.sleep", new_callable=AsyncMock):
         await cctv.handle_async_mjpeg_stream(viewer)
+    viewer.writer.write.assert_awaited_once()
     assert aioclient_mock.call_count == 1
 
 

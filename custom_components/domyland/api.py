@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable
 from contextlib import aclosing
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
@@ -65,29 +65,33 @@ def uses_door_frames(detail: dict) -> bool:
     return path.rstrip("/").endswith("/watch")
 
 
-def _jpeg_end(data: bytearray, start: int) -> int:
+def _jpeg_scan_start(data: bytearray, start: int) -> int:
     """Пропустить сегменты заголовка JPEG: EXIF может содержать целую миниатюру."""
     pos = start + 2
     while pos + 4 <= len(data) and data[pos] == 0xFF:
         marker = data[pos + 1]
-        if marker in (0xDA, 0xD9):  # Начало скана или конец изображения.
+        if marker in (0xDA, 0xD9, 0xD8):  # Начало скана, конец или новый кадр.
             break
         length = int.from_bytes(data[pos + 2 : pos + 4], "big")
         if length < 2:
             return -1
         pos += 2 + length
-    return data.find(b"\xff\xd9", pos)
+    return pos
 
 
-async def async_mjpeg_frames(chunks: AsyncIterable[bytes]) -> AsyncIterator[bytes]:
+async def async_mjpeg_frames(chunks: AsyncIterable[bytes]) -> AsyncGenerator[bytes]:
     """Выдать целые кадры одного соединения. При обрыве отбросить остаток."""
     buffer = bytearray()
     async for chunk in chunks:
         buffer.extend(chunk)
         while (start := buffer.find(b"\xff\xd8")) != -1:
-            end = _jpeg_end(buffer, start)
-            if end == -1:
+            scan = _jpeg_scan_start(buffer, start)
+            if scan == -1 or (end := buffer.find(b"\xff\xd9", scan)) == -1:
                 break
+            # Новый JPEG до конца текущего: сервер оборвал предыдущую часть.
+            if (restart := buffer.find(b"\xff\xd8", scan, end)) != -1:
+                del buffer[:restart]
+                continue
             if end + 2 - start > _MAX_FRAME_BYTES:
                 return
             frame = bytes(memoryview(buffer)[start : end + 2])
