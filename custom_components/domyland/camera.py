@@ -163,7 +163,9 @@ class _DomylandBaseCamera(DomylandBuildingEntity, Camera):
                 return
             self._upstreams.add(upstream)
             try:
-                frames = async_mjpeg_frames(upstream.content.iter_chunked(65536))
+                frames = async_mjpeg_frames(
+                    upstream.content.iter_chunked(65536), upstream.headers.get("Content-Type", "")
+                )
                 async with aclosing(frames):
                     while not self._stream_stopped:
                         async with asyncio.timeout(REQUEST_TIMEOUT):

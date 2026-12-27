@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 import aiohttp
+from aiohttp.helpers import parse_mimetype
 
 from .const import (
     API_BASE,
@@ -79,13 +80,21 @@ def _jpeg_scan_start(data: bytearray, start: int) -> int:
     return pos
 
 
-async def async_mjpeg_frames(chunks: AsyncIterable[bytes]) -> AsyncGenerator[bytes]:
+async def async_mjpeg_frames(
+    chunks: AsyncIterable[bytes], content_type: str = ""
+) -> AsyncGenerator[bytes]:
     """Выдать целые кадры одного соединения. При обрыве отбросить остаток."""
+    boundary = parse_mimetype(content_type).parameters.get("boundary")
+    delimiter = f"\r\n--{boundary}\r\n".encode() if boundary else None
     buffer = bytearray()
     async for chunk in chunks:
         buffer.extend(chunk)
         while (start := buffer.find(b"\xff\xd8")) != -1:
             scan = _jpeg_scan_start(buffer, start)
+            # Длина оборванного сегмента EXIF может захватить начало следующей части.
+            if delimiter and (part := buffer.find(delimiter, start, scan)) != -1:
+                del buffer[: part + len(delimiter)]
+                continue
             if scan == -1 or (end := buffer.find(b"\xff\xd9", scan)) == -1:
                 break
             # Новый JPEG до конца текущего: сервер оборвал предыдущую часть.
@@ -114,7 +123,10 @@ async def async_get_mjpeg_frame(
             if resp.status != 200:
                 return None
             if not preview:
-                async with aclosing(async_mjpeg_frames(resp.content.iter_chunked(4096))) as frames:
+                frames = async_mjpeg_frames(
+                    resp.content.iter_chunked(4096), resp.headers.get("Content-Type", "")
+                )
+                async with aclosing(frames):
                     return await anext(frames, None)
             buffer = bytearray()
             async for chunk in resp.content.iter_chunked(4096):

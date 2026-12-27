@@ -47,6 +47,18 @@ async def test_mjpeg_discards_cut_part_before_next_frame():
     assert [frame async for frame in api.async_mjpeg_frames(chunks())] == [WITH_THUMBNAIL, LIVE]
 
 
+async def test_multipart_boundary_ends_truncated_exif(cctv, camera, aioclient_mock, viewer):
+    part = b"\r\n--part\r\nContent-Type: image/jpeg\r\n\r\n"
+    cut = b"\xff\xd8\xff\xe1\x10\x00cut"
+    aioclient_mock.get(
+        camera["streamURL"], headers=MJPEG, content=part + cut + part + WITH_THUMBNAIL
+    )
+    with patch("custom_components.domyland.camera.asyncio.sleep", new_callable=AsyncMock):
+        await cctv.handle_async_mjpeg_stream(viewer)
+    assert viewer.writer.write.await_count > 0
+    assert viewer.writer.write.await_args.args[0].split(b"\r\n\r\n", 1)[1] == WITH_THUMBNAIL + b"\r\n"
+
+
 @pytest.fixture
 def viewer():
     request = make_mocked_request("GET", "/live")
@@ -146,7 +158,7 @@ async def test_pending_read_ends_on_unload_or_frame_timeout(cctv, viewer, unload
         ]
         reading.set()
         try:
-            yield Mock(status=200, content=reader, close=reader.feed_eof)
+            yield Mock(status=200, headers=MJPEG, content=reader, close=reader.feed_eof)
         finally:
             released += 1
             for handle in keepalives:
