@@ -205,10 +205,14 @@ class DomylandCoordinator(DataUpdateCoordinator[DomylandData]):
         except DomylandError as err:
             raise UpdateFailed(str(err)) from err
 
+        devices = dr.async_get(self.hass)
         buildings: dict[int, BuildingData] = {}
         for place in places:
             building_id = place.get("buildingId")
             if building_id is None:
+                continue
+            device = devices.async_get_device(identifiers={(DOMAIN, f"building_{building_id}")})
+            if device is not None and device.disabled_by is not None:
                 continue
             existing = buildings.get(building_id)
             is_flat = place.get("placeTypeId") == 1
