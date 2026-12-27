@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator, AsyncIterable
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 import aiohttp
+from aiohttp.helpers import parse_mimetype
 
 from .const import (
     API_BASE,
@@ -63,18 +66,48 @@ def uses_door_frames(detail: dict) -> bool:
     return path.rstrip("/").endswith("/watch")
 
 
-def _jpeg_end(data: bytearray, start: int) -> int:
+def _jpeg_scan_start(data: bytearray, start: int) -> int:
     """Пропустить сегменты заголовка JPEG: EXIF может содержать целую миниатюру."""
     pos = start + 2
     while pos + 4 <= len(data) and data[pos] == 0xFF:
         marker = data[pos + 1]
-        if marker in (0xDA, 0xD9):  # Начало скана или конец изображения.
+        if marker in (0xDA, 0xD9, 0xD8):  # Начало скана, конец или новый кадр.
             break
         length = int.from_bytes(data[pos + 2 : pos + 4], "big")
         if length < 2:
             return -1
         pos += 2 + length
-    return data.find(b"\xff\xd9", pos)
+    return pos
+
+
+async def async_mjpeg_frames(
+    chunks: AsyncIterable[bytes], content_type: str = ""
+) -> AsyncGenerator[bytes]:
+    """Выдать целые кадры одного соединения. При обрыве отбросить остаток."""
+    boundary = parse_mimetype(content_type).parameters.get("boundary")
+    delimiter = f"\r\n--{boundary}\r\n".encode() if boundary else None
+    buffer = bytearray()
+    async for chunk in chunks:
+        buffer.extend(chunk)
+        while (start := buffer.find(b"\xff\xd8")) != -1:
+            scan = _jpeg_scan_start(buffer, start)
+            # Длина оборванного сегмента EXIF может захватить начало следующей части.
+            if delimiter and (part := buffer.find(delimiter, start, scan)) != -1:
+                del buffer[: part + len(delimiter)]
+                continue
+            if scan == -1 or (end := buffer.find(b"\xff\xd9", scan)) == -1:
+                break
+            # Новый JPEG до конца текущего: сервер оборвал предыдущую часть.
+            if (restart := buffer.find(b"\xff\xd8", scan, end)) != -1:
+                del buffer[:restart]
+                continue
+            if end + 2 - start > _MAX_FRAME_BYTES:
+                return
+            frame = bytes(memoryview(buffer)[start : end + 2])
+            del buffer[: end + 2]
+            yield frame
+        if len(buffer) > _MAX_FRAME_BYTES:
+            return
 
 
 async def async_get_mjpeg_frame(
@@ -89,16 +122,18 @@ async def async_get_mjpeg_frame(
         ) as resp:
             if resp.status != 200:
                 return None
+            if not preview:
+                frames = async_mjpeg_frames(
+                    resp.content.iter_chunked(4096), resp.headers.get("Content-Type", "")
+                )
+                async with aclosing(frames):
+                    return await anext(frames, None)
             buffer = bytearray()
             async for chunk in resp.content.iter_chunked(4096):
                 buffer.extend(chunk)
-                if not preview and (start := buffer.find(b"\xff\xd8")) != -1:
-                    end = _jpeg_end(buffer, start)
-                    if end != -1 and end + 2 - start <= _MAX_FRAME_BYTES:
-                        return bytes(memoryview(buffer)[start : end + 2])
                 if len(buffer) > _MAX_FRAME_BYTES:
                     return None
-            if preview and buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
+            if buffer.startswith(b"\xff\xd8") and buffer.endswith(b"\xff\xd9"):
                 return bytes(buffer)
     except (aiohttp.ClientError, TimeoutError):
         pass
