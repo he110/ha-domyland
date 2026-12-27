@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import aiohttp
 from aiohttp import web
-from homeassistant.components.camera import Camera
+from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import (
     async_aiohttp_proxy_web,
@@ -12,8 +13,8 @@ from homeassistant.helpers.aiohttp_client import (
 )
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import async_get_mjpeg_frame, uses_door_frames
-from .const import DOMAIN
+from .api import async_get_mjpeg_frame, camera_https_url, uses_door_frames
+from .const import CONF_ENABLE_BAS_IP_WEBRTC, DOMAIN
 from .coordinator import DomylandConfigEntry, DomylandCoordinator
 from .entity import DomylandBuildingEntity
 
@@ -132,6 +133,9 @@ class DomylandDoorCamera(_DomylandBaseCamera):
     ) -> None:
         super().__init__(coordinator, building_id)
         self._door_id = door_id
+        self._webrtc_enabled = coordinator.config_entry.options.get(
+            CONF_ENABLE_BAS_IP_WEBRTC, False
+        )
         self._attr_unique_id = f"{DOMAIN}_access_camera_{door_id}"
 
     def _source(self) -> dict | None:
@@ -151,3 +155,33 @@ class DomylandDoorCamera(_DomylandBaseCamera):
         if (src := self._source()) and uses_door_frames(src):
             return await self.handle_async_still_stream(request, 0.5)
         return await super().handle_async_mjpeg_stream(request)
+
+    def _webrtc_source(self) -> str | None:
+        """Передать go2rtc свежую подписанную ссылку, сохранив параметры запроса."""
+        src = self._source()
+        if not self._webrtc_enabled or not src or not uses_door_frames(src):
+            return None
+        url = camera_https_url(src.get("video"))
+        if url is None or not url.path.rstrip("/").endswith("/watch"):
+            return None
+        path = url.path.rstrip("/").removesuffix("watch") + "go2rtc_ws"
+        return "webrtc:" + url._replace(scheme="wss", path=path).geturl()
+
+    @property
+    def supported_features(self) -> CameraEntityFeature:
+        """Без совместимого провайдера HA должен открыть покадровый просмотр."""
+        source = self._webrtc_source()
+        if source and any(
+            provider.async_is_supported(source)
+            for provider in self.hass.data.get(DATA_WEBRTC_PROVIDERS, ())
+        ):
+            return CameraEntityFeature.STREAM
+        return CameraEntityFeature(0)
+
+    async def stream_source(self) -> str | None:
+        """Источник WebRTC для провайдера Home Assistant."""
+        return self._webrtc_source()
+
+    async def async_create_stream(self) -> None:
+        """PyAV не поддерживает схему webrtc:; не передавать ему ссылку для HLS."""
+        return None

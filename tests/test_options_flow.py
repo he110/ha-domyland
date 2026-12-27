@@ -11,12 +11,26 @@ async def test_options_form_keeps_backup_optional_and_multiline(hass, entry):
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.FORM
     defaults = result["data_schema"]({})
-    assert defaults == {"enable_cameras": True, "camera_backup": ""}
+    assert defaults == {
+        "enable_cameras": True, "enable_bas_ip_webrtc": False, "camera_backup": "",
+    }
     marker = next(
         field for field in result["data_schema"].schema if field.schema == "camera_backup"
     )
     selector = result["data_schema"].schema[marker]
     assert selector.config["multiline"] is True
+
+
+async def test_webrtc_option_can_be_enabled_and_disabled(hass, entry):
+    for enabled in (True, False):
+        initial = await hass.config_entries.options.async_init(entry.entry_id)
+        assert initial["data_schema"]({})["enable_bas_ip_webrtc"] is not enabled
+        result = await hass.config_entries.options.async_configure(
+            initial["flow_id"],
+            user_input={"enable_cameras": True, "enable_bas_ip_webrtc": enabled},
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.options.get("enable_bas_ip_webrtc", False) is enabled
 
 
 @pytest.mark.parametrize(
@@ -45,12 +59,16 @@ async def test_invalid_backup_preserves_text_and_does_not_save_changed_options(
     initial = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
         initial["flow_id"],
-        user_input={"enable_cameras": False, "camera_backup": invalid_backup},
+        user_input={
+            "enable_cameras": False, "enable_bas_ip_webrtc": True,
+            "camera_backup": invalid_backup,
+        },
     )
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"camera_backup": "invalid_camera_backup"}
     assert result["data_schema"]({}) == {
         "enable_cameras": False,
+        "enable_bas_ip_webrtc": True,
         "camera_backup": invalid_backup,
     }
     assert dict(entry.options) == {"enable_cameras": True}
@@ -80,6 +98,7 @@ async def test_valid_backup_saves_sources_but_never_backup_text_in_options(
     reopened = await hass.config_entries.options.async_init(entry.entry_id)
     assert reopened["data_schema"]({}) == {
         "enable_cameras": False,
+        "enable_bas_ip_webrtc": False,
         "camera_backup": "",
     }
 

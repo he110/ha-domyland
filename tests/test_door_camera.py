@@ -1,9 +1,11 @@
 """Domyland door camera media selection using synthetic signed URLs."""
 
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 from aiohttp.test_utils import make_mocked_request
+from homeassistant.components.camera import CameraEntityFeature, CameraWebRTCProvider
+from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
 
 from custom_components.domyland.camera import DomylandDoorCamera
 
@@ -99,3 +101,76 @@ async def test_existing_mjpeg_is_proxied_directly(
     response = await door_camera.handle_async_mjpeg_stream(make_mocked_request("GET", "/"))
     assert response.content_type == "multipart/x-mixed-replace"
     assert aioclient_mock.call_count == 2
+
+
+@pytest.fixture
+def webrtc(hass, entry):
+    hass.config_entries.async_update_entry(
+        entry, options={"enable_cameras": True, "enable_bas_ip_webrtc": True},
+    )
+
+
+async def test_webrtc_off_by_default(door_camera):
+    assert await door_camera.stream_source() is None
+    assert not door_camera.supported_features
+
+
+async def test_webrtc_source(webrtc, door_camera, client, refresh, aioclient_mock):
+    assert await door_camera.stream_source() == (
+        "webrtc:wss://video.example.org/stream/intercom/abc/go2rtc_ws?stream_auth_token=first"
+    )
+    client.get_access_detail.return_value = {
+        **client.get_access_detail.return_value,
+        "videoType": 1,
+        "video": "https://video.example.org:8443/stream/intercom/abc/watch"
+        "?stream_auth_token=next&extra=a%2Bb%2Fc&extra=watch",
+    }
+    await refresh(door_camera.coordinator)
+    assert await door_camera.stream_source() == (
+        "webrtc:wss://video.example.org:8443/stream/intercom/abc/go2rtc_ws"
+        "?stream_auth_token=next&extra=a%2Bb%2Fc&extra=watch"
+    )
+    aioclient_mock.get(FRAME, content=JPEG)
+    assert await door_camera.async_camera_image() == JPEG
+
+
+@pytest.mark.parametrize(
+    "video",
+    [
+        None, 42, WATCH.replace("https:", "http:"), WATCH.replace("/watch", "/live"),
+        WATCH.replace("video.", "user@video."), WATCH + "#format=invalid",
+        "https://[bad/watch", "https://host:65536/watch", "https:///watch",
+    ],
+)
+async def test_invalid_player_is_not_a_webrtc_source(
+    webrtc, door_camera, client, refresh, video
+):
+    client.get_access_detail.return_value["video"] = video
+    await refresh(door_camera.coordinator)
+    assert await door_camera.stream_source() is None
+    assert not door_camera.supported_features
+
+
+async def test_only_advertise_webrtc_with_compatible_provider(
+    webrtc, door_camera, hass, client, refresh,
+):
+    provider = create_autospec(CameraWebRTCProvider, instance=True)
+    provider.async_is_supported.side_effect = lambda url: url.startswith("webrtc:wss:")
+    hass.data[DATA_WEBRTC_PROVIDERS] = {provider}
+    await door_camera.async_refresh_providers(write_state=False)
+    assert door_camera.supported_features == CameraEntityFeature.STREAM
+    assert door_camera.webrtc_provider is provider
+    assert await door_camera.async_create_stream() is None  # No PyAV/HLS for webrtc: URLs.
+
+    hass.data[DATA_WEBRTC_PROVIDERS].clear()
+    await door_camera.async_refresh_providers(write_state=False)
+    assert not door_camera.supported_features
+    assert door_camera.webrtc_provider is None
+    assert door_camera.available
+
+    hass.data[DATA_WEBRTC_PROVIDERS].add(provider)
+    client.get_access_detail.return_value.update(videoType="mjpeg")
+    await refresh(door_camera.coordinator)
+    await door_camera.async_refresh_providers(write_state=False)
+    assert await door_camera.stream_source() is None
+    assert not door_camera.supported_features

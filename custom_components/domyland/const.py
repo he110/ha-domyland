@@ -35,6 +35,7 @@ CONF_JWT = "jwt"  # Authorization (JWT domyland, живёт ~10 лет)
 CONF_CUSTOMER_ID = "customer_id"
 CONF_CUSTOMER_NAME = "customer_name"
 CONF_ENABLE_CAMERAS = "enable_cameras"
+CONF_ENABLE_BAS_IP_WEBRTC = "enable_bas_ip_webrtc"
 
 DEFAULT_ENABLE_CAMERAS = True
 
